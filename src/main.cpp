@@ -4,13 +4,14 @@
 #include <string>
 #include <vector>
 #include <sstream>
-#include <zlib.h> // <--- REQUIRED for decompression
+#include <cstring>  
+#include <zlib.h>
 
 namespace fs = std::filesystem;
 
 // --- Helper: Decompress Zlib Data ---
 std::string zlib_decompress(const std::string& data) {
-    z_stream zs;                        // z_stream is a struct from zlib.h
+    z_stream zs;                        
     memset(&zs, 0, sizeof(zs));
 
     if (inflateInit(&zs) != Z_OK) {
@@ -59,7 +60,6 @@ int main(int argc, char *argv[])
     std::string command = argv[1];
 
     if (command == "init") {
-        // ... (Keep your existing init code here) ...
         try {
             fs::create_directories(".git/objects");
             fs::create_directories(".git/refs");
@@ -95,17 +95,15 @@ int main(int argc, char *argv[])
             return EXIT_FAILURE;
         }
 
-        // Read the whole file into a string
         std::stringstream buffer;
         buffer << file.rdbuf();
         std::string compressed_content = buffer.str();
 
-        // 3. Decompress
+        // 3. Decompress & Parse
         try {
             std::string decompressed = zlib_decompress(compressed_content);
 
-            // 4. Parse the header: "blob <size>\0<content>"
-            // Find the first null byte '\0'
+            // Find the first null byte '\0' which separates header from content
             size_t null_pos = decompressed.find('\0');
             if (null_pos == std::string::npos) {
                 std::cerr << "Error: Malformed blob object.\n";
@@ -114,8 +112,6 @@ int main(int argc, char *argv[])
 
             // The content starts immediately after the null byte
             std::string content = decompressed.substr(null_pos + 1);
-
-            // 5. Print content (Use 'write' to strictly avoid adding extra newlines)
             std::cout.write(content.c_str(), content.size());
 
         } catch (const std::exception& e) {
