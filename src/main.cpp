@@ -6,7 +6,8 @@
 #include <sstream>
 #include <cstring>
 #include <iomanip>
-#include <algorithm> // For sorting
+#include <algorithm>
+#include <ctime> 
 #include <zlib.h>
 #include <openssl/sha.h>
 
@@ -64,7 +65,7 @@ std::string zlib_compress(const std::string& data) {
     return outstring;
 }
 
-// --- Helper: SHA-1 (Returns Hex String) ---
+// --- Helper: SHA-1 (Hex) ---
 std::string calculate_sha1_hex(const std::string& input) {
     unsigned char hash[SHA_DIGEST_LENGTH];
     SHA1((unsigned char*)input.c_str(), input.size(), hash);
@@ -74,14 +75,7 @@ std::string calculate_sha1_hex(const std::string& input) {
     return ss.str();
 }
 
-// --- Helper: SHA-1 (Returns Raw Bytes) ---
-std::string calculate_sha1_bytes(const std::string& input) {
-    unsigned char hash[SHA_DIGEST_LENGTH];
-    SHA1((unsigned char*)input.c_str(), input.size(), hash);
-    return std::string((char*)hash, SHA_DIGEST_LENGTH);
-}
-
-// --- Helper: Convert Hex String to Raw Bytes ---
+// --- Helper: Convert Hex String to Raw Bytes (For Trees) ---
 std::string hex_to_bytes(const std::string& hex) {
     std::string bytes;
     for (unsigned int i = 0; i < hex.length(); i += 2) {
@@ -92,47 +86,47 @@ std::string hex_to_bytes(const std::string& hex) {
     return bytes;
 }
 
-// --- Helper: Write Blob Object (From previous stage) ---
-std::string write_blob(const fs::path& file_path) {
-    std::ifstream file(file_path, std::ios::binary);
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    std::string content = buffer.str();
-
-    std::string header = "blob " + std::to_string(content.size()) + '\0';
+// --- Helper: Write Object to Disk ---
+// This handles the header, hashing, compressing, and file writing for ANY object type
+std::string write_object_to_disk(const std::string& content, const std::string& type) {
+    // 1. Create Header: "type size\0"
+    std::string header = type + " " + std::to_string(content.size()) + '\0';
     std::string store = header + content;
-    
+
+    // 2. Hash
     std::string sha1_hex = calculate_sha1_hex(store);
+
+    // 3. Compress
     std::string compressed = zlib_compress(store);
 
+    // 4. Write
     fs::path dir = fs::path(".git/objects") / sha1_hex.substr(0, 2);
     fs::create_directories(dir);
     std::ofstream out(dir / sha1_hex.substr(2), std::ios::binary);
     out.write(compressed.c_str(), compressed.size());
-    
+
     return sha1_hex;
 }
 
-// --- Struct for Tree Entry ---
+// --- Helper: Write Blob (Wrapper) ---
+std::string write_blob(const fs::path& file_path) {
+    std::ifstream file(file_path, std::ios::binary);
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    return write_object_to_disk(buffer.str(), "blob");
+}
+
 struct TreeEntry {
     std::string mode;
     std::string name;
     std::string sha1_hex;
-
-    // Sorting rule: By name
-    bool operator<(const TreeEntry& other) const {
-        return name < other.name;
-    }
+    bool operator<(const TreeEntry& other) const { return name < other.name; }
 };
 
-// --- Recursive Function for write-tree ---
 std::string write_tree_recursive(const fs::path& current_path) {
     std::vector<TreeEntry> entries;
-
     for (const auto& entry : fs::directory_iterator(current_path)) {
         std::string name = entry.path().filename().string();
-        
-        // Ignore .git folder
         if (name == ".git") continue;
 
         TreeEntry tree_entry;
@@ -142,8 +136,6 @@ std::string write_tree_recursive(const fs::path& current_path) {
             tree_entry.mode = "40000";
             tree_entry.sha1_hex = write_tree_recursive(entry.path());
         } else {
-            // Assume executable if file permissions say so, otherwise 100644
-            // For this challenge, simpler is better: assume regular file
             tree_entry.mode = "100644"; 
             if ((fs::status(entry.path()).permissions() & fs::perms::owner_exec) != fs::perms::none) {
                  tree_entry.mode = "100755";
@@ -152,32 +144,16 @@ std::string write_tree_recursive(const fs::path& current_path) {
         }
         entries.push_back(tree_entry);
     }
-
-    // Sort entries alphabetically
     std::sort(entries.begin(), entries.end());
 
-    // Build the Tree Object Content
     std::string tree_content;
     for (const auto& entry : entries) {
-        // Format: <mode> <name>\0<20_byte_sha>
         tree_content += entry.mode + " " + entry.name + '\0';
         tree_content += hex_to_bytes(entry.sha1_hex);
     }
-
-    // Wrap it in the object header
-    std::string header = "tree " + std::to_string(tree_content.size()) + '\0';
-    std::string store = header + tree_content;
-
-    // Calculate Hash and Save
-    std::string sha1_hex = calculate_sha1_hex(store);
-    std::string compressed = zlib_compress(store);
-
-    fs::path dir = fs::path(".git/objects") / sha1_hex.substr(0, 2);
-    fs::create_directories(dir);
-    std::ofstream out(dir / sha1_hex.substr(2), std::ios::binary);
-    out.write(compressed.c_str(), compressed.size());
-
-    return sha1_hex;
+    
+    // Use the generic helper
+    return write_object_to_disk(tree_content, "tree");
 }
 
 int main(int argc, char *argv[])
@@ -185,11 +161,7 @@ int main(int argc, char *argv[])
     std::cout << std::unitbuf;
     std::cerr << std::unitbuf;
 
-    if (argc < 2) {
-        std::cerr << "No command provided.\n";
-        return EXIT_FAILURE;
-    }
-
+    if (argc < 2) return EXIT_FAILURE;
     std::string command = argv[1];
 
     if (command == "init") {
@@ -245,15 +217,50 @@ int main(int argc, char *argv[])
             }
         } catch (...) { return EXIT_FAILURE; }
     }
-    // --- NEW: write-tree command ---
     else if (command == "write-tree") {
         try {
-            std::string hash = write_tree_recursive(fs::current_path());
-            std::cout << hash << "\n";
+            std::cout << write_tree_recursive(fs::current_path()) << "\n";
         } catch (const std::exception& e) {
             std::cerr << e.what() << '\n';
             return EXIT_FAILURE;
         }
+    }
+    // --- NEW: commit-tree command ---
+    else if (command == "commit-tree") {
+        if (argc < 3) return EXIT_FAILURE;
+        
+        std::string tree_sha = argv[2];
+        std::string parent_sha;
+        std::string message;
+
+        // Parse arguments: -p <parent> and -m <message>
+        for (int i = 3; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "-p" && i + 1 < argc) {
+                parent_sha = argv[++i];
+            } else if (arg == "-m" && i + 1 < argc) {
+                message = argv[++i];
+            }
+        }
+
+        // Get current timestamp
+        std::time_t now = std::time(nullptr);
+        std::string timestamp = std::to_string(now) + " +0000";
+        std::string author = "Your Name <you@example.com>";
+
+        // Build the Commit Content (Text-based!)
+        std::stringstream ss;
+        ss << "tree " << tree_sha << "\n";
+        if (!parent_sha.empty()) {
+            ss << "parent " << parent_sha << "\n";
+        }
+        ss << "author " << author << " " << timestamp << "\n";
+        ss << "committer " << author << " " << timestamp << "\n";
+        ss << "\n"; // Blank line between headers and message
+        ss << message << "\n";
+
+        // Save it using our generic helper
+        std::cout << write_object_to_disk(ss.str(), "commit") << "\n";
     }
     else {
         std::cerr << "Unknown command " << command << '\n';
